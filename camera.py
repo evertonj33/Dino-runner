@@ -3,9 +3,7 @@ import json
 import socket
 import time
 import uuid
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from statistics import median
 
 import cv2
 import mediapipe as mp
@@ -18,9 +16,10 @@ JANELA = "Dino Runner - camera do celular"
 LARGURA = 320
 ALTURA = 240
 FPS_PREVIA = 20
+LINHA_INICIAL = ALTURA // 3
 
-# Tornozelos esquerdo e direito no MediaPipe Pose.
-PONTOS_DO_SALTO = (27, 28)
+# Pontos 11 e 12 do MediaPipe Pose: ombros esquerdo e direito.
+PONTOS_DO_SALTO = (11, 12)
 
 OSSOS = (
     (11, 12), (11, 23), (12, 24), (23, 24),
@@ -32,64 +31,35 @@ OSSOS = (
 
 class DetectorCorporal:
     def __init__(self):
-        self.recalibrar()
+        self.linha = LINHA_INICIAL
+        self.rearmar()
 
-    def recalibrar(self):
-        self.linha = None
-        self.amostras = deque()
+    def rearmar(self):
         self.pronta = False
         self.armado = False
-        self.quadros_no_chao = 0
+        self.quadros_abaixo = 0
 
     def mover_linha(self, pixels):
-        if self.linha is not None:
-            self.linha = max(1, min(ALTURA - 3, self.linha + pixels))
-            self.armado = False
-            self.quadros_no_chao = 0
+        self.linha = max(1, min(ALTURA - 3, self.linha + pixels))
+        self.rearmar()
 
-    def atualizar(self, corpo, agora):
+    def atualizar(self, corpo):
         if not all(indice in corpo for indice in PONTOS_DO_SALTO):
-            self.pronta = False
-            self.armado = False
-            self.quadros_no_chao = 0
-            self.amostras.clear()
-            return False, "Mostre os dois tornozelos."
+            self.rearmar()
+            return False, "Mostre os dois ombros."
 
         esquerdo, direito = (corpo[i][1] for i in PONTOS_DO_SALTO)
-
-        if self.linha is None:
-            self.amostras.append((agora, esquerdo, direito))
-
-            while agora - self.amostras[0][0] > 1.25:
-                self.amostras.popleft()
-
-            tempo_parado = agora - self.amostras[0][0]
-            if len(self.amostras) < 5 or tempo_parado < 0.8:
-                return False, "Fique parado para calibrar."
-
-            _, esquerdos, direitos = zip(*self.amostras)
-
-            if max(esquerdos) - min(esquerdos) > 4:
-                return False, "Mantenha os dois pes parados."
-            if max(direitos) - min(direitos) > 4:
-                return False, "Mantenha os dois pes parados."
-
-            repouso = min(median(esquerdos), median(direitos))
-            self.linha = max(1, round(repouso) - 4)
-            self.amostras.clear()
-
         self.pronta = True
 
-        # Na imagem, Y aumenta para baixo. Dois quadros abaixo
-        # da linha preparam o detector para o próximo salto.
+        # Na imagem, Y aumenta para baixo. Uma margem de dois pixels
+        # evita rearmar o salto quando os ombros oscilam na linha.
         if min(esquerdo, direito) >= self.linha + 2:
-            self.quadros_no_chao += 1
-            if self.quadros_no_chao >= 2:
+            self.quadros_abaixo += 1
+            if self.quadros_abaixo >= 2:
                 self.armado = True
         else:
-            self.quadros_no_chao = 0
+            self.quadros_abaixo = 0
 
-        # Basta o primeiro quadro com os dois tornozelos acima.
         if self.armado and max(esquerdo, direito) < self.linha:
             self.armado = False
             return True, "PULO DETECTADO!"
@@ -97,7 +67,7 @@ class DetectorCorporal:
         if self.armado:
             return False, "PRONTO! Pule acima da linha."
 
-        return False, "Volte com os dois pes ao chao."
+        return False, "Deixe os ombros abaixo da linha."
 
 
 def localizar_corpo(resultado):
@@ -118,14 +88,8 @@ def analisar_quadro(pose, imagem):
 
 
 def mostrar_previa(imagem, corpo, linha, mensagem, total, conectado):
-    if linha is not None:
-        cv2.line(
-            imagem,
-            (0, linha),
-            (LARGURA - 1, linha),
-            (0, 235, 255),
-            1,
-        )
+    # A linha é desenhada inclusive quando o MediaPipe não vê ninguém.
+    cv2.line(imagem, (0, linha), (LARGURA - 1, linha), (0, 235, 255), 1)
 
     pontos = {
         indice: (round(x), round(y))
@@ -151,7 +115,7 @@ def mostrar_previa(imagem, corpo, linha, mensagem, total, conectado):
     linhas = (
         mensagem,
         f"{estado} | Pulos: {total}",
-        "W/S: linha | R: calibrar | B: luz | Q: sair",
+        "W/S: linha | R: reset | B: luz | Q: sair",
     )
 
     for indice, texto in enumerate(linhas):
@@ -190,12 +154,11 @@ def main():
     ultimo_pulo = -10.0
     proxima_analise = 0.0
     proxima_previa = 0.0
-    instante_quadro = 0.0
     numero_pulo = 0
     numero_pacote = 0
 
     corpo = {}
-    mensagem = "Mostre os dois tornozelos."
+    mensagem = "Mostre os dois ombros."
     captura = None
     pose = None
     analise = None
@@ -230,6 +193,16 @@ def main():
                 print("A câmera abriu, mas não enviou imagem.")
                 return
 
+            # Mostra a primeira imagem com a linha antes de carregar o detector.
+            cv2.namedWindow(JANELA, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(JANELA, 640, 610)
+
+            inicial = cv2.flip(cv2.resize(primeira, (LARGURA, ALTURA)), 1)
+            mostrar_previa(inicial, {}, detector.linha, "Carregando detector...", 0, False)
+
+            if (cv2.waitKey(1) & 0xFF) in (27, ord("q"), ord("Q")):
+                return
+
             print("Imagem recebida. Carregando MediaPipe Pose...", flush=True)
             pose = executor.submit(
                 mp.solutions.pose.Pose,
@@ -241,11 +214,8 @@ def main():
                 min_tracking_confidence=0.5,
             ).result()
 
-            cv2.namedWindow(JANELA, cv2.WINDOW_NORMAL)
-            cv2.resizeWindow(JANELA, 640, 610)
-
             print(f"Detector ativo: até {args.fps} análises por segundo.", flush=True)
-            print("Fique parado com os dois tornozelos visíveis.", flush=True)
+            print("Ajuste a linha um pouco acima dos ombros com W e S.", flush=True)
 
             leitura = leitor.submit(captura.read)
 
@@ -261,7 +231,7 @@ def main():
 
                     if origem != cliente:
                         print(f"Jogo conectado: {origem[0]}", flush=True)
-                        detector.recalibrar()
+                        detector.rearmar()
                         descartar_resultado = True
                         corpo = {}
                         ultimo_pulo = -10.0
@@ -270,8 +240,7 @@ def main():
                     cliente = origem
                     ultimo_contato = time.monotonic()
 
-                # A conclusão da análise acorda o laço mesmo que o
-                # DroidCam ainda esteja capturando a próxima imagem.
+                # A análise pode terminar enquanto o DroidCam lê outro quadro.
                 pendentes = [leitura] if analise is None else [leitura, analise]
                 wait(pendentes, timeout=0.05, return_when=FIRST_COMPLETED)
 
@@ -284,7 +253,7 @@ def main():
 
                     if not descartar_resultado:
                         corpo = pontos
-                        pulou, mensagem = detector.atualizar(corpo, instante_quadro)
+                        pulou, mensagem = detector.atualizar(corpo)
 
                         if pulou:
                             numero_pulo += 1
@@ -292,7 +261,7 @@ def main():
 
                 conectado = cliente is not None and agora - ultimo_contato < 4
 
-                # O salto dispara um pacote imediatamente.
+                # Envia o pulo ao jogo antes de desenhar a prévia.
                 if conectado and (pulou or agora - ultimo_envio >= 0.08):
                     numero_pacote += 1
                     pacote = {
@@ -341,9 +310,7 @@ def main():
                         proxima_analise + intervalo_analise,
                         agora,
                     )
-                    instante_quadro = agora
                     descartar_resultado = False
-
                     quadro_analise = imagem.copy() if desenhar else imagem
                     analise = executor.submit(analisar_quadro, pose, quadro_analise)
 
@@ -360,15 +327,12 @@ def main():
                     )
 
                     mostrar_previa(
-                        imagem,
-                        corpo,
-                        detector.linha,
-                        aviso,
-                        numero_pulo,
-                        conectado,
+                        imagem, corpo, detector.linha, aviso,
+                        numero_pulo, conectado,
                     )
 
                     tecla = cv2.waitKey(1) & 0xFF
+
                     if tecla in (27, ord("q"), ord("Q")):
                         break
                     elif tecla in (ord("w"), ord("W")):
@@ -378,11 +342,11 @@ def main():
                         detector.mover_linha(1)
                         descartar_resultado = True
                     elif tecla in (ord("r"), ord("R")):
-                        detector.recalibrar()
+                        detector.mover_linha(LINHA_INICIAL - detector.linha)
                         descartar_resultado = True
                     elif tecla in (ord("b"), ord("B")):
                         leitor.submit(captura.set, cv2.CAP_PROP_SETTINGS, 1)
-                        detector.recalibrar()
+                        detector.rearmar()
                         descartar_resultado = True
 
                     if cv2.getWindowProperty(JANELA, cv2.WND_PROP_VISIBLE) < 1:
